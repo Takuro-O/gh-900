@@ -282,6 +282,7 @@
       </div>
       <div id="resume-banner"></div>
       <div id="today-stats" style="display:flex;gap:10px;padding:0 16px 20px;"></div>
+      <div id="wrongs-card"></div>
       <div id="category-list" role="list"></div>
     </div>
 
@@ -336,6 +337,13 @@
         <p style="font-size:var(--fs-base);font-weight:600;color:var(--c-sub);margin:20px 0 4px;">学習履歴</p>
         <p style="font-size:var(--fs-xs);color:var(--c-sub);margin-bottom:12px;">タップで詳細を表示</p>
         <div id="history-list"></div>
+        <p style="font-size:var(--fs-base);font-weight:600;color:var(--c-sub);margin:24px 0 4px;">記録のバックアップ</p>
+        <p style="font-size:var(--fs-xs);color:var(--c-sub);margin-bottom:12px;">機種変更やブラウザのデータ削除に備えて、成績をファイルに残せます。APIキーは含みません。</p>
+        <div style="display:flex;gap:10px;">
+          <button type="button" class="tappable" id="export-btn" style="flex:1;height:44px;background:var(--c-surface);color:var(--c-text);border-radius:var(--radius-s);font-size:var(--fs-base);font-weight:600;">ファイルに保存</button>
+          <button type="button" class="tappable" id="import-btn" style="flex:1;height:44px;background:var(--c-surface);color:var(--c-text);border-radius:var(--radius-s);font-size:var(--fs-base);font-weight:600;">ファイルから戻す</button>
+        </div>
+        <input type="file" id="import-file" accept=".json,application/json" hidden>
       </div>
     </div>
 
@@ -503,6 +511,11 @@
       topics: ['GitHub Actions', 'GitHub Copilotの機能', 'Copilotのエージェント機能とマルチモデル', 'Copilotのプランの違い', 'GitHub Codespaces', '開発コンテナー', 'github.devエディター', '2要素認証とパスキー', 'リポジトリとOrganizationの権限・ロール', 'Enterprise Managed Users', 'CopilotのOrganizationポリシー', 'リポジトリの公開範囲', 'ブランチ保護ルール', 'Organizationの設定とチーム'] },
   ];
 
+  // 間違えた問題の解き直し用。FIELDS には入れない（ホームのドメイン一覧・ドメイン別成績には出さない）
+  const WRONGS_FIELD = { id: 'wrongs', icon: '🔁', name: '間違えた問題', sub: '', areas: [], topics: [], virtual: true };
+  const WRONGS_PER_ROUND = 10;
+  const findField = id => (id === 'wrongs' ? WRONGS_FIELD : FIELDS.find(f => f.id === id));
+
   // ── 表記統一：テーマ名・選択肢の正規化 ──────────────
   // 略称 → 正式名称（NFKC正規化後の形で記述）
   const TOPIC_ALIASES = {
@@ -632,7 +645,7 @@
       const raw = localStorage.getItem(PROGRESS_KEY);
       if (!raw) return null;
       const p = JSON.parse(raw);
-      const field = FIELDS.find(f => f.id === p?.fieldId);
+      const field = findField(p?.fieldId);
       const okQs = Array.isArray(p?.questions) && p.questions.length > 0 && p.questions.every(q =>
         q && typeof q.q === 'string' && Array.isArray(q.choices) && q.choices.length === 4 &&
         Number.isInteger(q.answer) && q.answer >= 0 && q.answer < 4 && typeof q.explanation === 'string');
@@ -722,6 +735,7 @@
   function renderHome() {
     renderResumeBanner();
     renderTodayStats();
+    renderWrongsCard();
     renderCategoryList();
   }
 
@@ -1819,7 +1833,17 @@ ${planBlock}${avoidBlock}【良問の条件】
     reviewWrap.innerHTML = '';
     if (wrong.length > 0) reviewWrap.appendChild(makeReviewButton(record, wrong.length));
 
-    document.getElementById('retry-btn').onclick = () => {
+    const retryBtn = document.getElementById('retry-btn');
+    const isWrongs = record.field === 'wrongs';
+    retryBtn.textContent = isWrongs ? '続きを解き直す' : 'もう一度';
+    retryBtn.setAttribute('aria-label', isWrongs ? '残りの間違えた問題を解き直す' : 'もう一度挑戦する');
+    retryBtn.onclick = () => {
+      if (isWrongs) {
+        if (collectWrongs().length) { startWrongs(); return; }
+        showPage('home');
+        showToast('間違えた問題は、すべて解き直せました。');
+        return;
+      }
       openConfig(record.field);
       showPage('home');
     };
@@ -1839,31 +1863,87 @@ ${planBlock}${avoidBlock}【良問の条件】
     return btn;
   }
 
-  function startReview(record) {
-    const f = FIELDS.find(x => x.id === record.field);
-    const wrong = (record.questions || []).filter(q => !q.isRight && Array.isArray(q.choices));
-    if (!f || wrong.length === 0) { showToast('復習できる問題がありません。', 'info'); return; }
+  // 選択肢の順番を入れ替えて、位置で覚えてしまうのを防ぐ
+  function reshuffle(q) {
+    const order = shuffle(q.choices.map((_, i) => i));
+    const out = {
+      q: q.q,
+      choices: order.map(i => q.choices[i]),
+      answer: order.indexOf(q.answer),
+      explanation: typeof q.explanation === 'string' ? q.explanation : '',
+      topic: q.topic || '',
+      volatile: !!q.volatile,
+    };
+    // ランダム出題や解き直しの問題は、元のドメインを覚えておく（苦手テーマの集計に使う）
+    if (q.fieldId) Object.assign(out, { fieldId: q.fieldId, fieldName: q.fieldName, fieldIcon: q.fieldIcon });
+    return out;
+  }
 
-    // 選択肢の順番を入れ替えて、位置で覚えてしまうのを防ぐ
-    const qs = wrong.map(q => {
-      const order = shuffle(q.choices.map((_, i) => i));
-      return {
-        q: q.q,
-        choices: order.map(i => q.choices[i]),
-        answer: order.indexOf(q.answer),
-        explanation: q.explanation,
-        topic: q.topic || '',
-        volatile: !!q.volatile,
-      };
-    });
+  function startSet(field, questions, useSource) {
     Object.assign(quizSession, {
-      field: f, count: qs.length,
-      questions: qs, current: 0, answers: [], isReview: true, useSource: !!record.source,
+      field, count: questions.length,
+      questions, current: 0, answers: [], isReview: true, useSource,
     });
     saveProgress();
     showPage('quiz');
     renderQuestion();
     document.querySelector('main').scrollTop = 0;
+  }
+
+  function startReview(record) {
+    const f = findField(record.field);
+    const wrong = (record.questions || []).filter(q => !q.isRight && Array.isArray(q.choices));
+    if (!f || wrong.length === 0) { showToast('復習できる問題がありません。', 'info'); return; }
+    startSet(f, wrong.map(reshuffle), !!record.source);
+  }
+
+  // ── 間違えた問題の解き直し（全履歴から） ─────────
+  // 最後に解いたとき間違えた問題を集める。正解すると自然に一覧から外れる
+  function collectWrongs() {
+    const latest = new Map();
+    state.history.forEach(h => { // history は新しい順
+      (Array.isArray(h.questions) ? h.questions : []).forEach(q => {
+        if (!q || typeof q.q !== 'string' || !Array.isArray(q.choices) || q.choices.length !== 4 || typeof q.isRight !== 'boolean') return;
+        if (!Number.isInteger(q.answer) || q.answer < 0 || q.answer > 3) return;
+        const key = q.q + '\u0001' + q.choices[q.answer];
+        const e = latest.get(key);
+        if (e) { if (!q.isRight) e.misses++; return; }
+        latest.set(key, {
+          q, open: !q.isRight, misses: q.isRight ? 0 : 1, date: h.date,
+          fieldId: q.fieldId || h.field, fieldName: q.fieldName || h.fieldName, fieldIcon: q.fieldIcon || h.fieldIcon,
+        });
+      });
+    });
+    // 何度も間違えた問題から。同じ回数なら、前に解いたものから
+    return [...latest.values()].filter(e => e.open)
+      .sort((a, b) => b.misses - a.misses || new Date(a.date) - new Date(b.date));
+  }
+
+  function startWrongs() {
+    const list = collectWrongs().slice(0, WRONGS_PER_ROUND);
+    if (!list.length) { showToast('解き直す問題はありません。', 'info'); return; }
+    startSet(WRONGS_FIELD, list.map(e => reshuffle({ ...e.q, fieldId: e.fieldId, fieldName: e.fieldName, fieldIcon: e.fieldIcon })), false);
+  }
+
+  function renderWrongsCard() {
+    const el = document.getElementById('wrongs-card');
+    el.innerHTML = '';
+    const n = collectWrongs().length;
+    if (!n) return;
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'category-card tappable';
+    card.style.cssText = 'width:calc(100% - 32px);text-align:left;color:inherit;font-size:inherit;border-color:var(--c-primary);';
+    const per = Math.min(n, WRONGS_PER_ROUND);
+    card.innerHTML = `
+      <span class="category-icon" aria-hidden="true">🔁</span>
+      <span style="flex:1;min-width:0;">
+        <span style="display:block;font-size:var(--fs-md);font-weight:700;">間違えた問題を解き直す</span>
+        <span style="display:block;font-size:var(--fs-sm);color:var(--c-sub);">${per}問ずつ・正解すると外れます</span>
+      </span>
+      <span style="font-size:var(--fs-base);font-weight:700;color:var(--c-danger);white-space:nowrap;">${n}問</span>`;
+    card.onclick = startWrongs;
+    el.appendChild(card);
   }
 
   // ── 履歴の詳細 ─────────────────────────────────
@@ -1951,6 +2031,7 @@ ${planBlock}${avoidBlock}【良問の条件】
     // 分野別（[CRITICAL修正] fs.name, fs.icon は history から取得 → esc() で保護）
     const fieldStats = {};
     state.history.forEach(h => {
+      if (h.field === 'wrongs') return; // 解き直しはドメイン別の行にしない（総数と苦手テーマには数える）
       if (!fieldStats[h.field]) fieldStats[h.field] = { answered: 0, correct: 0, name: h.fieldName, icon: h.fieldIcon };
       fieldStats[h.field].answered += h.count;
       fieldStats[h.field].correct  += h.correct;
@@ -2058,6 +2139,73 @@ ${planBlock}${avoidBlock}【良問の条件】
         showToast('リセットしました', 'info');
       },
     });
+  }
+
+  // ── 記録のバックアップ ─────────────────────────
+  const APP_ID = STORAGE_KEY.split('_')[0];
+  function exportBackup() {
+    if (!state.history.length) { showToast('保存する記録がまだありません。', 'info'); return; }
+    const d = new Date();
+    const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    const name = `${APP_ID}-backup-${ymd}.json`;
+    const text = JSON.stringify({ app: APP_ID, version: 1, exportedAt: d.toISOString(), state });
+    const file = new File([text], name, { type: 'application/json' });
+    const download = () => {
+      const url = URL.createObjectURL(file);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      showToast('バックアップを保存しました。');
+    };
+    // iPhone などは共有メニューから保存する方が確実。使えない端末はダウンロード
+    if (window.matchMedia && matchMedia('(pointer: coarse)').matches && navigator.canShare && navigator.canShare({ files: [file] })) {
+      navigator.share({ files: [file] }).catch(e => { if (e.name !== 'AbortError') download(); });
+    } else download();
+  }
+
+  // 読み込んだ記録は、形を確かめてから使う
+  function cleanRecord(h) {
+    if (!h || typeof h.id !== 'string' || typeof h.field !== 'string' || typeof h.date !== 'string' || isNaN(Date.parse(h.date))) return null;
+    const count = h.count, correct = h.correct;
+    if (!Number.isInteger(count) || count < 1 || !Number.isInteger(correct) || correct < 0 || correct > count) return null;
+    const str = v => (typeof v === 'string' ? v : '');
+    return {
+      id: h.id, date: h.date, field: h.field, fieldName: str(h.fieldName), fieldIcon: str(h.fieldIcon),
+      review: !!h.review, source: !!h.source, slim: !!h.slim, count, correct,
+      questions: (Array.isArray(h.questions) ? h.questions : []).filter(q => q && typeof q.q === 'string' &&
+        Array.isArray(q.choices) && q.choices.length === 4 && q.choices.every(c => typeof c === 'string') &&
+        Number.isInteger(q.answer) && q.answer >= 0 && q.answer < 4),
+    };
+  }
+
+  // いまの記録は残したまま、ファイルにだけある回を足す
+  function mergeBackup(data) {
+    if (!data || data.app !== APP_ID || !data.state || !Array.isArray(data.state.history)) return null;
+    const have = new Set(state.history.map(h => h.id));
+    const added = data.state.history.map(cleanRecord).filter(h => h && !have.has(h.id));
+    const sum = k => added.reduce((s, h) => s + h[k], 0);
+    const total = k => Math.max((state[k] || 0) + sum(k === 'totalAnswered' ? 'count' : 'correct'), Number(data.state[k]) || 0);
+    state = {
+      history: state.history.concat(added).sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, MAX_HISTORY),
+      totalAnswered: total('totalAnswered'),
+      totalCorrect: total('totalCorrect'),
+    };
+    saveState();
+    return added.length;
+  }
+
+  function importBackup(file) {
+    if (file.size > 5 * 1024 * 1024) { showToast('ファイルが大きすぎます。', 'error'); return; }
+    file.text().then(text => {
+      const n = mergeBackup(JSON.parse(text));
+      if (n === null) { showToast(`${APP_ID.toUpperCase().replace('900', '-900')} のバックアップではありません。`, 'error'); return; }
+      renderStats();
+      showToast(n ? `${n}回分の記録を戻しました。` : '追加する記録はありませんでした。', n ? 'success' : 'info');
+    }).catch(() => showToast('ファイルを読み込めませんでした。', 'error'));
   }
 
   // ── モーダル共通：フォーカス移動・Tab循環・Esc・背景の操作無効化 ──
@@ -2182,9 +2330,18 @@ ${planBlock}${avoidBlock}【良問の条件】
   });
 
   // ── 初期化 ────────────────────────────────────
+  document.getElementById('export-btn').addEventListener('click', exportBackup);
+  document.getElementById('import-btn').addEventListener('click', () => document.getElementById('import-file').click());
+  document.getElementById('import-file').addEventListener('change', e => {
+    const f = e.target.files && e.target.files[0];
+    if (f) importBackup(f);
+    e.target.value = '';
+  });
   document.getElementById('source-input').addEventListener('input', () => { updateSourceCount(); updateFocusHint(); });
   showPage('home');
   _booted = true;
+  // 一度開けば、電波がなくても問題バンクから解ける
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
 </script>
 </body>
